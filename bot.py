@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import io
 import json
 import os
 import re
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import feedparser
 from atproto import Client, models
@@ -29,6 +33,9 @@ FEED_URL = (
     + quote(SEARCH_QUERY)
     + "&hl=ja&gl=JP&ceid=JP:ja"
 )
+FETCH_TIMEOUT = 30  # 秒
+FETCH_RETRY_WAITS = (30, 60, 120)  # 失敗後、次に試すまでの秒数（最大4回試す）
+ERROR_BODY_LIMIT = 500  # 失敗時にログへ出す応答本文の文字数
 MAX_POSTS_PER_RUN = 5
 MAX_ARTICLE_AGE = timedelta(hours=24)
 STATE_RETENTION = timedelta(days=7)
@@ -131,10 +138,50 @@ def parse_entry(entry: feedparser.FeedParserDict) -> Article | None:
     )
 
 
-def fetch_articles(url: str) -> list[Article]:
-    feed = feedparser.parse(url)
+def describe_response(status: int, url: str, content_type: str, body: bytes) -> str:
+    """失敗原因を追えるよう、応答の概要と本文の先頭を1行にまとめる。"""
+    head = " ".join(body.decode("utf-8", errors="replace").split())[:ERROR_BODY_LIMIT]
+    return f"HTTP {status} / {content_type} / {url} / 本文: {head}"
+
+
+def fetch_feed(url: str) -> feedparser.FeedParserDict:
+    request = Request(url, headers={"User-Agent": feedparser.USER_AGENT})
+    try:
+        with urlopen(request, timeout=FETCH_TIMEOUT) as res:
+            status, final_url, body = res.status, res.url, res.read()
+            content_type = res.headers.get("Content-Type", "")
+    except HTTPError as e:
+        detail = describe_response(
+            e.code, e.url, e.headers.get("Content-Type", ""), e.read()
+        )
+        raise RuntimeError(detail) from e
+    feed = feedparser.parse(
+        io.BytesIO(body), response_headers={"content-type": content_type}
+    )
     if feed.get("bozo") and not feed.entries:
-        raise RuntimeError(f"RSSの取得に失敗しました: {feed.get('bozo_exception')}")
+        detail = describe_response(status, final_url, content_type, body)
+        raise RuntimeError(f"{feed.get('bozo_exception')} / {detail}")
+    return feed
+
+
+def fetch_feed_with_retry(url: str) -> feedparser.FeedParserDict:
+    """一時的なエラーに備え、間隔を空けて取り直す。"""
+    attempts = len(FETCH_RETRY_WAITS) + 1
+    for attempt, wait in enumerate((*FETCH_RETRY_WAITS, None), start=1):
+        try:
+            return fetch_feed(url)
+        except Exception as e:  # noqa: BLE001 - 通信エラーも応答の異常も同じく取り直す
+            print(f"RSS取得失敗 ({attempt}/{attempts}): {e}", file=sys.stderr)
+            if wait is None:
+                raise RuntimeError(
+                    f"RSSの取得に失敗しました（{attempts}回試行）: {e}"
+                ) from e
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def fetch_articles(url: str) -> list[Article]:
+    feed = fetch_feed_with_retry(url)
     parsed = (parse_entry(e) for e in feed.entries)
     return [a for a in parsed if a is not None and a.title]
 
